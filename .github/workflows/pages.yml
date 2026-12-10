@@ -27,6 +27,12 @@ jobs:
         with:
           path: web/api/feed.json
           key: feed-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        if: vars.HETZNER_PUBLIC_ENABLED == 'true'
+        with:
+          name: public-site
+          path: web/
+          retention-days: 1
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web
@@ -42,3 +48,41 @@ jobs:
     steps:
       - id: site
         uses: actions/deploy-pages@v4
+
+  publish-hetzner:
+    needs: build
+    if: github.ref == 'refs/heads/main' && vars.HETZNER_PUBLIC_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: hetzner-public
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: public-site
+          path: site
+      - name: Publish site over SSH
+        env:
+          SSH_HOST: ${{ vars.PUBLIC_SSH_HOST }}
+          SSH_USER: ${{ vars.PUBLIC_SSH_USER }}
+          SSH_KEY: ${{ secrets.PUBLIC_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PUBLIC_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -s site/index.html
+          python3 -m json.tool site/api/feed.json > /dev/null
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "${SSH_KEY:?}" > ~/.ssh/public_site
+          printf '%s\n' "${KNOWN_HOSTS:?}" > ~/.ssh/known_hosts
+          tar -C site -czf - . | ssh -i ~/.ssh/public_site -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -- "${SSH_USER:?}@${SSH_HOST:?}" '
+            set -eu
+            cd /srv/www/govsecradar
+            umask 022
+            mkdir -p releases
+            release=$(mktemp -d releases/site.XXXXXXXX)
+            tar --no-same-owner --no-same-permissions -xzf - -C "$release"
+            test -s "$release/index.html" && test -s "$release/api/feed.json" || exit 1
+            chmod 755 "$release"
+            ln -s "$release" "$release.link"
+            mv -Tf "$release.link" current
+            find releases -mindepth 1 -maxdepth 1 -type d -name "site.*" -mtime +2 ! -path "$release" -exec rm -r -- {} +
+          '
